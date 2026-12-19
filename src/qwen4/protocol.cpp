@@ -135,6 +135,7 @@ struct Request {
     uint64_t lora_generation = 0;
     std::string image_file;
     std::string system_hint;
+    size_t hold_at = 0;   // the client's own prompt ends here; the rest is the server's continuation (Prefix::hold_at)
     int limit = 0;
     std::vector<int> prompt, stops;
     SampleCfg sampling;
@@ -232,6 +233,13 @@ struct Session {
         std::vector<int> turn_reply;
         bool turn_live = false;
         size_t boundary = 0;
+        // A server continuation (GEN hold_at=N: the client's own prompt ends at N, the rest is what this
+        // server wrote) moves the chunk-boundary state into the server's text. The client's next request can
+        // leave that text before the new boundary (its history tokenized another way), so the boundary at or
+        // before N stays here, on the host, until the next request: that one goes on from it instead of
+        // dropping the whole conversation. Only while the conversation stays resident (park drops it).
+        size_t hold_at = 0;
+        std::vector<uint8_t> hold;
         Vec logits;
         std::vector<std::array<int, 3>> positions;
         std::vector<ImageKey> images;
@@ -239,7 +247,7 @@ struct Session {
         SystemPrefixKey system_key;
 
         size_t bytes() const {
-            return sizeof(Prefix) + tail.capacity() + tokens.capacity() * sizeof(int) + logits.capacity() * sizeof(float) +
+            return sizeof(Prefix) + tail.capacity() + hold.capacity() + tokens.capacity() * sizeof(int) + logits.capacity() * sizeof(float) +
                    positions.capacity() * sizeof(positions[0]) + images.capacity() * sizeof(ImageKey) +
                    snapshot.data.capacity();
         }
@@ -353,6 +361,7 @@ struct Session {
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
+        if (gpu_model) std::printf(" hold_at=1");   // (GEN hold_at=N: Prefix::hold_at)
         if (gpu_model) {
             // Where the routed experts are at startup (GpuModel::expert_residency).
             const auto r = gpu_model->expert_residency();
@@ -493,6 +502,8 @@ struct Session {
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
         size_t saved_boundary = 0;
+        size_t hold_pos = 0;                  // (Prefix::hold_at) what this request leaves held for the next one
+        std::vector<uint8_t> hold_keep;
         if (cache && shared == total && prefix.tokens.size() == total) {
             if (archive && resident_prefix != variant) gpu_model->import_prefix(prefix.snapshot);
             reused = gpu_model->restore_prefix(Point::PromptEnd);
@@ -534,10 +545,37 @@ struct Session {
             }
             const bool from_window = !from_turn && !from_end && !windows.empty() &&
                                      (!from_boundary || windows.rbegin()->first > prefix.boundary);
+            // The client left the server's own text before its chunk boundary: on from the held client boundary.
+            const size_t hold_now = prefix.hold_at;
+            const bool from_hold = !from_turn && !from_end && !from_tail && !from_window && !from_boundary &&
+                hold_now && !prefix.hold.empty() && shared >= hold_now && total > hold_now;
             const size_t resident = from_turn ? shared_turn :
                                     (from_window ? windows.rbegin()->first :
-                                    (from_end ? prefix.tokens.size() : (from_boundary ? prefix.boundary : 0)));
+                                    (from_end ? prefix.tokens.size() : (from_boundary ? prefix.boundary :
+                                    (from_hold ? hold_now : 0))));
             const bool from_system = system_hit && system_key.position > resident;
+            std::vector<uint8_t> hold_data = std::move(prefix.hold);
+            // A server continuation that reads on past the client's prompt (hold_at) moves the device's chunk
+            // boundary into the server's text: keep the client's boundary on the host first (once per turn; a
+            // continuation of a continuation keeps the one it has).
+            if (req.hold_at && cache && images.empty() && boundary > req.hold_at) {
+                if (hold_now && hold_now <= req.hold_at && shared >= hold_now && !hold_data.empty()) {
+                    hold_pos = hold_now;
+                    if (from_hold) hold_keep = hold_data;
+                    else hold_keep = std::move(hold_data);
+                } else if (prev_boundary && prev_boundary <= req.hold_at && shared >= prev_boundary &&
+                           (from_end || from_boundary)) {
+                    try {
+                        hold_keep = gpu_model->download_prompt_state(static_cast<int>(prev_boundary),
+                                                                     Point::ChunkBoundary);
+                        hold_pos = prev_boundary;
+                    } catch (const std::exception& e) {
+                        hold_keep.clear();
+                        std::fprintf(stderr, "qwen4 prefix: the client boundary %zu was not held (%s)\n",
+                                     prev_boundary, e.what());
+                    }
+                }
+            }
             // Reading on overwrites KV rows and both saved states. Forget the old prompt first,
             // so a request that fails or is cancelled part-way leaves nothing to restore.
             if (archive && !from_system && (from_end || from_boundary) && resident_prefix != variant)
@@ -560,7 +598,19 @@ struct Session {
                 const auto& [position, data] = *windows.rbegin();
                 reused = gpu_model->restore_window_state(static_cast<int>(position), data);
             } else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
-            else {
+            else if (from_hold) {
+                try {
+                    reused = gpu_model->restore_window_state(static_cast<int>(hold_now), hold_data);
+                    std::fprintf(stderr, "qwen4 prefix: on from the held client boundary %zu (the prompt left the "
+                                         "server's own text at %zu)\n", hold_now, shared);
+                } catch (const std::logic_error& e) {
+                    std::fprintf(stderr, "qwen4 prefix: the held client boundary %zu could not be used (%s)\n",
+                                 hold_now, e.what());
+                    if (!rid.empty()) gpu_model->forget_prefix();
+                    reset_model();
+                    reused = 0;
+                }
+            } else {
                 if (!rid.empty()) gpu_model->forget_prefix();
                 reset_model();
             }
@@ -671,6 +721,10 @@ struct Session {
                 prefix.positions = std::move(positions);
                 prefix.images = std::move(images);
                 prefix.boundary = saved_boundary;
+                if (hold_pos && saved_boundary > hold_pos && !hold_keep.empty()) {
+                    prefix.hold_at = hold_pos;
+                    prefix.hold = std::move(hold_keep);
+                }
                 prefix.logits = logits;
                 // On disk: the rows up to the chunk boundary and the state saved there.
                 if (persist_text && saved_boundary && saved_boundary % chunk_sz == 0) {
@@ -1238,6 +1292,7 @@ struct Session {
             if (key == "stop_token") req.stops.push_back(parse_int(value));
             else if (key == "seed") req.seed = std::stoll(value);
             else if (key == "system_prefix") req.system_hint = value;
+            else if (key == "hold_at") req.hold_at = static_cast<size_t>(std::max(0, parse_int(value)));
             else if (key == "lora_generation" && live_lora) req.lora_generation = parse_generation(value);
             else if (key == "ablate") {
                 if (value != "0" && value != "1")
@@ -1308,6 +1363,10 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     auto park = [&](int slot) {
         gpu.select_slot(slot);
         auto& current = resident[slot];
+        if (current.session) {                // (a held client boundary lives only while its conversation is resident)
+            current.session->prefix.hold = {};
+            current.session->prefix.hold_at = 0;
+        }
         const size_t need = current.session && !current.session->prefix.tokens.empty() ? gpu.parked_prefix_bytes() : 0;
         if (store.prepare(need)) {
             // Each activation has a unique, monotonically increasing timestamp.
@@ -1330,7 +1389,10 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             if (same == prefix.tokens.size() && same == req.prompt.size()) return same;
             const size_t chunk = gpu.prefill_chunk_size();
             if (same && same == prefix.tokens.size() && same % chunk == 0) return same;
-            return same >= slot.session->prefix.boundary ? slot.session->prefix.boundary : 0;
+            if (prefix.boundary && same >= prefix.boundary) return prefix.boundary;
+            // (the prompt left the server's own text before its boundary: the client's, held on the host)
+            if (prefix.hold_at && !prefix.hold.empty() && same >= prefix.hold_at) return prefix.hold_at;
+            return size_t{0};
         };
         int target = -1;
         size_t best = 0;
