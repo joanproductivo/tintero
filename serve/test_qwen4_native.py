@@ -357,6 +357,24 @@ class HistoryInTheModelsIds(unittest.TestCase):
         history = [self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK]
         self.assertEqual(self.svc._as_written(list(history)), history)
 
+    def test_the_answers_outlive_the_server(self):
+        """With TINTERO_PREFIX_PERSIST_DIR the remembered answers go to disk next to the engine's saved prompts: the
+        next server (after a restart, with those prompts in the model's own ids) still finds them."""
+        with TemporaryDirectory() as d:
+            self.svc.engine = MagicMock(spawn=("tintero", [], None, None, {"TINTERO_PREFIX_PERSIST_DIR": d}))
+            held = [self.ASK, self.PLAIN, *self.SPLIT, self.END]
+            self.svc._note_written([self.ASK], held[1:], False)
+            self.svc._written_timer.cancel()
+            self.svc._write_written()
+            again = server.Service.__new__(server.Service)
+            again.tok, again.template, again.stop_ids = self.Tok(), MagicMock(qwen=True), {self.END}
+            again.engine = MagicMock(spawn=("tintero", [], None, None, {"TINTERO_PREFIX_PERSIST_DIR": d}))
+            history = [self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK]
+            self.assertEqual(again._as_written(history), held + [self.ASK])
+            Path(d, server.Service.WRITTEN_FILE).write_bytes(b"TNTWRIT1 another tokenizer")
+            again._written = None
+            self.assertEqual(again._as_written(list(history)), history)
+
     def test_changed_text_is_left_as_rendered(self):
         self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
         for new in ([6, self.PLAIN, self.ANSWER, self.END, self.ASK],          # (another question)

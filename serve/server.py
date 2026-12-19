@@ -3946,8 +3946,90 @@ class Service:
             return
         seq = array.array("i", ids)
         seq.extend(produced)
-        kept = [w for w in (getattr(self, "_written", None) or []) if len(w) > len(seq) or seq[:len(w)] != w]
+        kept = [w for w in self._written_now() if len(w) > len(seq) or seq[:len(w)] != w]
         self._written = [seq] + kept[:11]
+        self._keep_written()
+
+    WRITTEN_FILE, WRITTEN_EVERY = "tintero-written-v1.bin", 10.0
+
+    def _written_file(self):
+        """Where the remembered answers outlive the server: next to the engine's saved prompts
+        (TINTERO_PREFIX_PERSIST_DIR).  Those hold the model's own ids, so after a restart a history tokenized again
+        would not match them past the first answer the model wrote differently."""
+        spawn = getattr(getattr(self, "engine", None), "spawn", None)   # (StrataEngine: exe, args, cwd, log, env)
+        env = (spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None) or os.environ
+        d = env.get("TINTERO_PREFIX_PERSIST_DIR")
+        return Path(d) / self.WRITTEN_FILE if d else None
+
+    def _vocab_key(self) -> bytes:
+        """The tokenizer the remembered ids belong to (its size and first tokens)."""
+        key = getattr(self, "_vocab_key_cache", None)
+        if key is None:
+            n = len(getattr(self.tok, "tokens", None) or ())
+            sample = b"".join(self.tok.token_bytes(i) for i in range(min(n, 4096)))
+            key = self._vocab_key_cache = struct.pack("<Q", n) + hashlib.sha256(sample).digest()[:8]
+        return key
+
+    def _written_now(self) -> list:
+        """The remembered answers: on first use, the ones the last server left on disk."""
+        written = getattr(self, "_written", None)
+        if written is None:
+            written = self._written = self._read_written()
+        return written
+
+    def _read_written(self) -> list:
+        path = self._written_file()
+        try:
+            data = path.read_bytes() if path is not None else b""
+        except OSError:
+            return []
+        key = self._vocab_key()
+        at = 8 + len(key) + 4
+        if len(data) < at or data[:8] != b"TNTWRIT1" or data[8:8 + len(key)] != key:
+            return []
+        out = []
+        for _ in range(min(struct.unpack_from("<I", data, at - 4)[0], 12)):
+            n = struct.unpack_from("<I", data, at)[0] if at + 4 <= len(data) else -1
+            if n < 0 or at + 4 + 4 * n > len(data):
+                return []
+            seq = array.array("i")
+            seq.frombytes(data[at + 4:at + 4 + 4 * n])
+            if sys.byteorder != "little":
+                seq.byteswap()
+            out.append(seq)
+            at += 4 + 4 * n
+        return out
+
+    def _keep_written(self) -> None:
+        """To disk soon: at most every WRITTEN_EVERY seconds (a restart then loses at most that)."""
+        if getattr(self, "_written_timer", None) is not None or self._written_file() is None:
+            return
+        timer = threading.Timer(self.WRITTEN_EVERY, self._write_written)
+        timer.daemon = True
+        self._written_timer = timer
+        timer.start()
+
+    def _write_written(self) -> None:
+        self._written_timer = None
+        path, written = self._written_file(), list(getattr(self, "_written", None) or [])
+        if path is None:
+            return
+        parts = [b"TNTWRIT1", self._vocab_key(), struct.pack("<I", len(written))]
+        for seq in written:
+            seq = array.array("i", seq)
+            if sys.byteorder != "little":
+                seq.byteswap()
+            parts += [struct.pack("<I", len(seq)), seq.tobytes()]
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(b"".join(parts))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except OSError as e:
+            print(f"[tintero] the history's own ids were not kept on disk ({e})", flush=True)
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its
@@ -3964,7 +4046,7 @@ class Service:
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
         flat = array.array("i", new)
-        for seq in getattr(self, "_written", None) or []:
+        for seq in self._written_now():
             m = min(len(new), len(seq))
             k = 0
             while k < m and seq[k:k + 4096] == flat[k:k + 4096]:   # (whole blocks compared in C, then id by id)
