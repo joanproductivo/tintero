@@ -1650,7 +1650,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                 layout += prefix_turn_enabled(*gpu_model) ? "/split1024" : "/split1024-replay";
             persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0),
                             env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
-                            !gpu_model->supports_ablate() && !gpu_model->has_dflash());
+                            !gpu_model->has_dflash());   // (ablated requests are left out one by one)
             if (persistent) session.persistent = &persistent;
         }
         session.live_lora = live_lora;

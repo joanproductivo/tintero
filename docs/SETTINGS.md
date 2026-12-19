@@ -315,8 +315,8 @@ a conversation cuts its file back; a prompt that leaves a file well before its e
 with the same start, a rewritten history) gets a file of its own. An older file whose tokens all start a
 newer one goes once the newer one is on disk. A conversation larger than the whole budget is not saved.
 
-- Requires `TINTERO_QWEN4_PREFIX=1`. DFlash, LoRA, ablation, image requests and requests with
-  system-prefix hints are excluded.
+- Requires `TINTERO_QWEN4_PREFIX=1`. DFlash and LoRA engines are excluded, and so are ablated requests,
+  image requests and requests with system-prefix hints.
 - Saving copies the new rows from the GPU once the prompt is read, before the reply, in segments of at
   most 4096 tokens (about 50 MB for Qwen4 35B): host memory holds at most two of them, and the reply waits
   for all but the last write. Loading needs host memory for the whole prefix.
