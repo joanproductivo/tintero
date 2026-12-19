@@ -4245,8 +4245,8 @@ class Service:
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
-            if produced and not emb:                    # (on from its own text: StrataEngine.hold_key)
-                smp_call = {**(smp_call or {}), "_hold_at": len(ids)}
+            if produced and not emb and (getattr(self.engine, "info", None) or {}).get("hold_at"):
+                smp_call = {**(smp_call or {}), "_hold_at": len(ids)}   # (on from its own text: StrataEngine.hold_key)
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, claimed = fair_slice_seconds(), None, False, False
