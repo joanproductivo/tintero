@@ -145,14 +145,6 @@ bool seek(FILE* f, uint64_t at) {
 #endif
 }
 
-bool seek_end(FILE* f) {
-#ifdef _WIN32
-    return !_fseeki64(f, 0, SEEK_END);
-#else
-    return !fseeko(f, 0, SEEK_END);
-#endif
-}
-
 bool read_all(FILE* f, void* data, size_t bytes) {
     auto* p = static_cast<uint8_t*>(data);
     for (size_t done = 0; done < bytes;) {
@@ -286,7 +278,7 @@ struct Entry {
     std::string name;
     uint64_t size = 0;
     fs::file_time_type used{};
-    bool ours = false, trusted = false;
+    bool ours = false;
     uint64_t pieces = 0;
     std::vector<int> ids;
     std::vector<Segment> segments;
@@ -297,6 +289,7 @@ struct Entry {
 struct Job {
     fs::path path, publish;
     bool create = false;
+    uint64_t offset = 0;      // where an appended segment starts (the index's end of the file)
     FileHeader file{};
     SegmentHeader head{};
     std::vector<uint64_t> parts;
@@ -308,21 +301,26 @@ struct Written {
     uint64_t state_check = 0, rows_check = 0;
 };
 
+// The sum of a segment's rows, piece by piece (as load reads them).
+uint64_t rows_digest(const Bytes& rows, const std::vector<uint64_t>& parts) {
+    uint64_t check = 0, at = 0;
+    for (uint64_t n : parts) {
+        check = digest(rows.data() + at, size_t(n), check);
+        at += n;
+    }
+    return check;
+}
+
 Written write_segment(Job& job) {
     Written w;
     w.state_check = digest(job.rows.state);
-    uint64_t rows_check = 0, at = 0;
-    for (uint64_t n : job.parts) {
-        rows_check = digest(job.rows.rows.data() + at, size_t(n), rows_check);
-        at += n;
-    }
-    w.rows_check = rows_check;
+    w.rows_check = rows_digest(job.rows.rows, job.parts);
     job.head.state_check = w.state_check;
     job.head.rows_check = w.rows_check;
     job.head.ids_check = digest(job.ids);
     job.head.check = header_check(job.head, job.parts);
     File f = open_file(job.path, job.create ? Mode::Create : Mode::Update);
-    if (!f || (!job.create && !seek_end(f.get())) ||
+    if (!f || (!job.create && !seek(f.get(), job.offset)) ||
         (job.create && !write_all(f.get(), &job.file, sizeof job.file)) ||
         !write_all(f.get(), &job.head, sizeof job.head) ||
         !write_all(f.get(), job.parts.data(), job.parts.size() * sizeof(uint64_t)) ||
@@ -357,6 +355,8 @@ struct PrefixArchive::Impl {
     std::future<Written> writer;
     std::string writing;      // the entry the writer is writing to
     size_t writing_segment = 0;
+    bool writing_fresh = false;              // (a new file, still .pending)
+    std::vector<std::string> superseded;     // older copies, dropped once the writer's last segment is safe
 
     ~Impl() { drain(); }
 
@@ -372,7 +372,8 @@ struct PrefixArchive::Impl {
         std::erase_if(entries, [&](const Entry& e) { return e.name == name; });
     }
 
-    // The writer's last segment: its sums into the index, or the conversation goes if it failed.
+    // The writer's last segment: its sums into the index. If it failed, a new file goes and an
+    // older one keeps the segments before it.
     void drain() {
         if (!writer.valid()) return;
         Written w;
@@ -383,9 +384,13 @@ struct PrefixArchive::Impl {
         if (e && w.ok && writing_segment < e->segments.size()) {
             e->segments[writing_segment].state_check = w.state_check;
             e->segments[writing_segment].rows_check = w.rows_check;
+            for (const auto& old : superseded)
+                if (old != writing) drop(old);
         } else if (e) {
-            drop(writing);
+            if (writing_fresh) drop(writing);
+            else cut(*e, writing_segment);
         }
+        superseded.clear();
         writing.clear();
     }
 
@@ -431,7 +436,10 @@ struct PrefixArchive::Impl {
         entries.clear();
         const auto oldest = fs::file_time_type::clock::now() - lifetime;
         std::vector<std::string> names;
-        for (const auto& item : fs::directory_iterator(dir)) names.push_back(item.path().filename().string());
+        for (const auto& item : fs::directory_iterator(dir)) {
+            try { names.push_back(item.path().filename().string()); }
+            catch (const std::exception&) {}  // (a name this code page cannot show: not one of ours)
+        }
         std::error_code ec;
         for (const auto& name : names) {
             if (name.starts_with(file_prefix) && name.ends_with(pending_suffix)) {
@@ -510,21 +518,17 @@ struct PrefixArchive::Impl {
             into[i] = total;
             total += full[i];
         }
-        hit.data.resize(total);
         File file = open_file(dir / best->name, Mode::Read);
+        if (!file) return {};    // (busy, or no longer a plain file: left as it is)
+        hit.data.resize(total);
         for (size_t k = 0; k < best_k; ++k) {
             const auto& s = best->segments[k];
-            bool ok = file && seek(file.get(), s.offset + sizeof(SegmentHeader) + s.parts.size() * sizeof(uint64_t) +
-                                                   (s.to - s.from) * sizeof(int));
-            if (ok && s.state) {
-                if (k + 1 == best_k) {
-                    ok = read_all(file.get(), hit.data.data(), state_bytes) &&
-                         digest(hit.data.data(), state_bytes) == s.state_check;
-                } else {
-                    ok = seek(file.get(), s.offset + sizeof(SegmentHeader) + s.parts.size() * sizeof(uint64_t) +
-                                              (s.to - s.from) * sizeof(int) + state_bytes);
-                }
-            }
+            const uint64_t state_at = s.offset + sizeof(SegmentHeader) + s.parts.size() * sizeof(uint64_t) +
+                                      (s.to - s.from) * sizeof(int);
+            const bool here = k + 1 == best_k;
+            if (!seek(file.get(), here || !s.state ? state_at : state_at + state_bytes)) return {};
+            bool ok = !here || (read_all(file.get(), hit.data.data(), state_bytes) &&
+                                digest(hit.data.data(), state_bytes) == s.state_check);
             uint64_t check = 0;
             for (size_t i = 0; ok && i < s.parts.size(); ++i) {
                 const size_t n = size_t(s.parts[i]);
@@ -544,7 +548,6 @@ struct PrefixArchive::Impl {
         std::error_code ec;
         best->used = fs::file_time_type::clock::now();
         fs::last_write_time(dir / best->name, best->used, ec);
-        best->trusted = true;
         std::fprintf(stderr, "prefix archive: loaded_tokens=%zu bytes=%zu read_ms=%.1f\n", length, hit.data.size(),
                      std::chrono::duration<double, std::milli>(Clock::now() - start).count());
         return hit;
@@ -569,57 +572,105 @@ struct PrefixArchive::Impl {
         e.size = at;
     }
 
-    void reading(const std::vector<int>& prompt, size_t reused) {
-        drain();
-        for (auto& e : entries)
-            if (e.trusted && common(e.ids, prompt, size_t(e.end())) > reused) e.trusted = false;
-    }
-
     void save(const std::vector<int>& prompt, size_t position, const Pieces& pieces, const Capture& capture) {
         drain();
         if (position < step || position > prompt.size() || position > context) return;
-        // The file this conversation goes on in: one whose rows match the engine's, with the
-        // longest start of this prompt. Segments past a changed message are cut off.
-        Entry* base = nullptr;
-        size_t from = 0, keep = 0;
-        for (auto& e : entries) {
-            if (!e.ours || !e.trusted) continue;
+        const auto zero = pieces(0);
+        // Files holding a start of this prompt, at their last segment inside it; the longest first.
+        struct Candidate {
+            std::string name;
+            size_t keep, at;
+        };
+        std::vector<Candidate> candidates;
+        for (const auto& e : entries) {
+            if (!e.ours || e.pieces != zero.size()) continue;
             const size_t shared = common(e.ids, prompt, position);
             size_t k = e.segments.size();
             while (k && e.segments[k - 1].to > shared) --k;
-            const size_t at = k ? size_t(e.segments[k - 1].to) : 0;
-            if (at > from) {
-                base = &e;
-                from = at;
-                keep = k;
+            if (k) candidates.push_back({e.name, k, size_t(e.segments[k - 1].to)});
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const auto& x, const auto& y) { return x.at > y.at; });
+        if (!candidates.empty() && position - candidates.front().at < step) return;
+        // A file goes on only where its rows are the engine's own, byte for byte. A row depends on
+        // every row before it, so a segment the engine holds unchanged means the same reading up to
+        // there; the same tokens read again (a reply read as a prompt, say) give other bytes and are
+        // never mixed into one file. The last such segment is found by halving: once a row differs,
+        // every later one does.
+        std::string name;
+        size_t from = 0, keep = 0;
+        int checks = 0;
+        auto same = [&](const Entry& e, size_t k) {
+            const auto& s = e.segments[k - 1];
+            ++checks;
+            const auto rows = capture(size_t(s.from), size_t(s.to), false).rows;
+            uint64_t bytes = 0;
+            for (uint64_t n : s.parts) bytes += n;
+            return rows.size() == bytes && rows_digest(rows, s.parts) == s.rows_check;
+        };
+        for (const auto& c : candidates) {
+            if (c.at <= from || checks >= 8) break;
+            const Entry& e = *find(c.name);
+            size_t good = 0;           // segments known to match
+            if (same(e, c.keep)) {
+                good = c.keep;
+            } else {
+                for (size_t hi = c.keep - 1; good < hi && checks < 8;) {
+                    const size_t mid = (good + hi + 1) / 2;
+                    if (same(e, mid)) good = mid;
+                    else hi = mid - 1;
+                }
+            }
+            if (good && e.segments[good - 1].to > from) {
+                name = c.name;
+                keep = good;
+                from = size_t(e.segments[good - 1].to);
+            }
+        }
+        Entry* base = name.empty() ? nullptr : find(name);
+        // A prompt that leaves the file well before its end is another conversation (or one written
+        // anew): it gets a file of its own and this one stays. A change near the end cuts it back.
+        if (base) {
+            const size_t shared = common(base->ids, prompt, size_t(base->end()));
+            if (shared < base->end() && base->end() - shared > 2 * step) {
+                base = nullptr;
+                name.clear();
+                from = keep = 0;
             }
         }
         if (position - from < step) return;
-        const auto zero = pieces(0);
-        if (base && base->pieces != zero.size()) return;
         const bool fresh = !base;
-        std::string name;
-        if (base) {
-            name = base->name;
-            cut(*base, keep);
-            if (!find(name)) return;
-        } else {
+        // Everything this save writes, checked against the budget before anything changes.
+        std::vector<size_t> before = pieces(from);
+        const auto all = pieces(position);
+        if (before.size() != zero.size() || all.size() != zero.size()) return;
+        const uint64_t segments = (position - from + step - 1) / step;
+        uint64_t bytes = (fresh ? sizeof(FileHeader) : 0) +
+                         segments * (sizeof(SegmentHeader) + zero.size() * sizeof(uint64_t)) +
+                         (position - from) * sizeof(int) + state_bytes;
+        for (size_t i = 0; i < all.size(); ++i) bytes += all[i] - before[i];
+        if ((fresh ? 0 : base->segments[keep - 1].end) + bytes > budget) {
+            std::fprintf(stderr, "prefix archive: %zu tokens do not fit the budget, not saving them\n", position);
+            return;
+        }
+        if (fresh) {
             uint64_t key[] = {identity, digest(prompt.data(), position * sizeof(int)),
                               uint64_t(std::chrono::system_clock::now().time_since_epoch().count())};
             char text[32];
             std::snprintf(text, sizeof text, "%016llx", (unsigned long long)digest(key, sizeof key));
             name = std::string(file_prefix) + text + std::string(file_suffix);
             if (find(name) || fs::exists(dir / name)) return;
+        } else {
+            cut(*base, keep);
+            if (!find(name)) return;
         }
+        if (!make_room(bytes, fresh ? std::string() : name)) return;
         // Segments of at most `step` tokens, so a long read never needs all its rows in memory at once.
         // Only the last one carries the state: the engine has it only there. A new file is written
         // under another name and published with its last segment.
-        std::vector<size_t> before = pieces(from);
         for (size_t a = from; a < position;) {
             const size_t b = std::min(position, a + step);
             const bool last = b == position, first = fresh && a == from;
             const auto after = pieces(b);
-            if (after.size() != zero.size() || before.size() != zero.size()) return;
             Job job;
             job.head = {segment_magic, a, b, last ? 1u : 0u, 0, 0, 0, 0};
             uint64_t rows = 0;
@@ -628,12 +679,11 @@ struct PrefixArchive::Impl {
                 rows += after[i] - before[i];
             }
             job.ids.assign(prompt.begin() + a, prompt.begin() + b);
-            const uint64_t bytes = sizeof(SegmentHeader) + job.parts.size() * sizeof(uint64_t) +
-                                   job.ids.size() * sizeof(int) + (last ? state_bytes : 0) + rows;
-            const uint64_t head = first ? sizeof(FileHeader) : 0;
             drain();
-            if (!first && !find(name)) return;   // (the writer failed on the last segment)
-            if (!make_room(head + bytes, first ? std::string() : name)) return;
+            if (!first) {
+                const Entry* e = find(name);
+                if (!e || e->end() != a) return;    // (the writer failed: the file went, or was cut back)
+            }
             try { job.rows = capture(a, b, last); } catch (...) {
                 if (fresh && !first) drop(name);
                 throw;
@@ -656,25 +706,26 @@ struct PrefixArchive::Impl {
             job.path = dir / (fresh ? name + std::string(pending_suffix) : name);
             if (fresh && last) job.publish = dir / name;
             Entry* e = find(name);
-            const uint64_t offset = e->size + head;
-            e->segments.push_back({a, b, offset, offset + bytes, 0, 0, last, job.parts});
+            job.offset = e->size;
+            const uint64_t offset = e->size + (first ? sizeof(FileHeader) : 0);
+            const uint64_t size = sizeof(SegmentHeader) + job.parts.size() * sizeof(uint64_t) +
+                                  job.ids.size() * sizeof(int) + (last ? state_bytes : 0) + rows;
+            e->segments.push_back({a, b, offset, offset + size, 0, 0, last, job.parts});
             e->ids.insert(e->ids.end(), job.ids.begin(), job.ids.end());
-            e->size = offset + bytes;
+            e->size = offset + size;
             e->used = fs::file_time_type::clock::now();
-            e->trusted = true;
+            if (last) {
+                // Earlier copies of this conversation: their tokens all start this one.
+                for (const auto& o : entries)
+                    if (o.ours && o.name != name && o.end() <= position && common(o.ids, prompt, position) == o.end())
+                        superseded.push_back(o.name);
+            }
             writing = name;
             writing_segment = e->segments.size() - 1;
+            writing_fresh = fresh;
             writer = std::async(std::launch::async, [job = std::move(job)]() mutable { return write_segment(job); });
             before = after;
             a = b;
-        }
-        if (fresh) {
-            // Earlier versions of this conversation: their tokens all start this one.
-            std::vector<std::string> older;
-            for (const auto& e : entries)
-                if (e.ours && e.name != name && e.end() <= position && common(e.ids, prompt, position) == e.end())
-                    older.push_back(e.name);
-            for (const auto& old : older) drop(old);
         }
     }
 };
@@ -730,14 +781,12 @@ PrefixArchive::Hit PrefixArchive::load(const std::vector<int>& prompt, size_t re
     return {};
 }
 
-void PrefixArchive::reading(const std::vector<int>& prompt, size_t reused) {
+void PrefixArchive::wait() {
 #if defined(_WIN32) || defined(__linux__)
     if (impl) {
-        try { impl->reading(prompt, reused); }
+        try { impl->drain(); }
         catch (const std::exception& e) { std::fprintf(stderr, "prefix archive: %s\n", e.what()); }
     }
-#else
-    (void)prompt, (void)reused;
 #endif
 }
 

@@ -30,35 +30,50 @@ void set_env(const char* name, const std::string& value) {
 }
 
 // A fake engine: three pieces (two that grow by row, one by whole groups of four rows) and a
-// small state. What it holds depends on `lineage`: the same tokens read again give other bytes.
+// small state. Its bytes depend on the reading each row came from: the same tokens read again give
+// other bytes from where the new reading started.
 constexpr size_t state_bytes = 48;
 std::vector<size_t> pieces(size_t n) { return {n * 6, n * 2, n / 4 * 3}; }
-uint8_t row_byte(int lineage, size_t piece, size_t at) { return uint8_t(lineage * 31 + piece * 17 + at * 7 + at / 251); }
-Bytes state_at(int lineage, size_t n) { return Bytes(state_bytes, uint8_t(n * 13 + lineage)); }
+size_t rows(size_t a, size_t b) { return (b - a) * 8 + (b / 4 - a / 4) * 3; }
 struct Engine {
-    int lineage = 1;
-    size_t captured = 0, largest = 0;
+    std::vector<std::pair<size_t, int>> readings{{0, 1}};    // (first token, reading)
+    size_t captured = 0, largest = 0, fail_from = SIZE_MAX;
+    int reading(size_t token) const {
+        int r = 0;
+        for (const auto& [from, id] : readings) if (token >= from) r = id;
+        return r;
+    }
+    void read_again(size_t from, int id) {
+        std::erase_if(readings, [&](const auto& r) { return r.first >= from; });
+        readings.push_back({from, id});
+    }
+    uint8_t byte(size_t piece, size_t at) const {
+        const size_t token = piece == 0 ? at / 6 : piece == 1 ? at / 2 : at / 3 * 4;
+        return uint8_t(reading(token) * 31 + piece * 17 + at * 7 + at / 251);
+    }
+    Bytes state(size_t n) const { return Bytes(state_bytes, uint8_t(n * 13 + reading(n - 1))); }
+    // What the engine would import: the state at `n`, then every piece's rows [0, n).
+    Bytes expected(size_t n) const {
+        Bytes data = state(n);
+        const auto p = pieces(n);
+        for (size_t i = 0; i < p.size(); ++i)
+            for (size_t at = 0; at < p[i]; ++at) data.push_back(byte(i, at));
+        return data;
+    }
     Archive::Capture capture() {
-        return [this](size_t from, size_t to, bool state) {
+        return [this](size_t from, size_t to, bool with_state) {
+            if (from == fail_from) throw std::runtime_error("the engine failed");
             Archive::Rows r;
-            if (state) r.state = state_at(lineage, to);
+            if (with_state) r.state = state(to);
             const auto a = pieces(from), b = pieces(to);
             for (size_t i = 0; i < a.size(); ++i)
-                for (size_t at = a[i]; at < b[i]; ++at) r.rows.push_back(row_byte(lineage, i, at));
+                for (size_t at = a[i]; at < b[i]; ++at) r.rows.push_back(byte(i, at));
             captured += r.rows.size();
             largest = std::max(largest, to - from);
             return r;
         };
     }
 };
-// What the engine would import: the state at `n`, then every piece's rows [0, n).
-Bytes expected(int lineage, size_t n) {
-    Bytes data = state_at(lineage, n);
-    const auto p = pieces(n);
-    for (size_t i = 0; i < p.size(); ++i)
-        for (size_t at = 0; at < p[i]; ++at) data.push_back(row_byte(lineage, i, at));
-    return data;
-}
 std::vector<int> tokens(size_t n, int start = 1) {
     std::vector<int> t(n);
     std::iota(t.begin(), t.end(), start);
@@ -92,7 +107,7 @@ int main() {
             if (a) live = {&a};
         };
         auto files = [&] {
-            for (Archive* a : live) a->reading({}, 0);              // (any call waits for the writer)
+            for (Archive* a : live) a->wait();
             std::vector<fs::path> found;
             for (auto& f : fs::directory_iterator(dir))
                 if (f.path().extension() == ".bin") found.push_back(f.path());
@@ -115,6 +130,7 @@ int main() {
 
         Engine engine;
         const auto first = tokens(40);
+        const auto second = join(first, tokens(20, 500));
         {
             Archive a;
             open(a);
@@ -124,25 +140,22 @@ int main() {
             CHECK(!busy);
             a.save(first, 7, pieces, engine.capture());              // shorter than a step: nothing
             CHECK(files().empty());
-            a.reading(first, 0);
             a.save(first, 32, pieces, engine.capture());
             CHECK(engine.largest == 8);                                // in segments of a step
             auto hit = a.load(join(first, {99}), 0, pieces);
-            CHECK(hit.length == 32 && hit.data == expected(1, 32));
+            CHECK(hit.length == 32 && hit.data == engine.expected(32));
             CHECK(!a.load(tokens(32), 0, pieces).length);             // never the whole prompt
             CHECK(!a.load(join(first, {99}), 32, pieces).length);     // nothing past what the engine has
             CHECK(!a.load(tokens(40, 2), 0, pieces).length);
-            // The next turn appends only its new rows.
-            const auto second = join(first, tokens(20, 500));
+            // The next turn compares the last segment and appends only its new rows.
             engine.captured = 0;
-            a.reading(second, 32);
             a.save(second, 56, pieces, engine.capture());
-            CHECK(engine.captured == 24 * 8 + (56 / 4 - 32 / 4) * 3);
+            CHECK(engine.captured == rows(24, 32) + rows(32, 56));
             CHECK(files().size() == 1);
             hit = a.load(join(second, {7}), 0, pieces);
-            CHECK(hit.length == 56 && hit.data == expected(1, 56));
+            CHECK(hit.length == 56 && hit.data == engine.expected(56));
             hit = a.load(join(first, tokens(9, 700)), 0, pieces);      // a turn that went another way
-            CHECK(hit.length == 32 && hit.data == expected(1, 32));
+            CHECK(hit.length == 32 && hit.data == engine.expected(32));
             // Less than a step more: not worth a state.
             engine.captured = 0;
             a.save(join(second, tokens(5, 900)), 61, pieces, engine.capture());
@@ -153,35 +166,58 @@ int main() {
         {
             Archive a;
             open(a);
-            const auto second = join(first, tokens(20, 500));
-            // A new engine has not read this file: no appends until it loads it.
+            // A new engine that holds the same rows (it loaded them) goes on in the same file.
+            const auto third = join(second, tokens(20, 800));
             engine.captured = 0;
-            a.save(join(second, tokens(20, 800)), 72, pieces, engine.capture());
-            CHECK(files().size() == 1);                                // a new file replaced the older one
-            CHECK(engine.captured == 72 * 8 + 72 / 4 * 3);
-            auto hit = a.load(join(second, tokens(20, 800)), 0, pieces);
-            CHECK(hit.length == 72 && hit.data == expected(1, 72));
-            // The engine read the same tokens again (other bytes): a new file, never mixed.
-            engine.lineage = 2;
-            const auto third = join(join(second, tokens(20, 800)), tokens(30, 1200));
-            a.reading(third, 10);
-            a.save(third, 96, pieces, engine.capture());
+            a.save(third, 72, pieces, engine.capture());
+            CHECK(engine.captured == rows(48, 56) + rows(56, 72));
             CHECK(files().size() == 1);
-            hit = a.load(join(third, {1}), 0, pieces);
-            CHECK(hit.length == 96 && hit.data == expected(2, 96));
-            // A changed message: the file keeps what is before it and goes on from there.
-            auto edited = third;
-            edited[50] = -5;
-            a.reading(edited, 50);
+            CHECK(a.load(third, 0, pieces).data == engine.expected(72));
+            // The engine read the same tokens again (other bytes): a new file, never mixed, and the
+            // older copy goes once the new one is on disk.
+            engine.read_again(0, 2);
+            const auto fourth = join(third, tokens(30, 1200));
+            a.save(fourth, 96, pieces, engine.capture());
+            CHECK(files().size() == 1);
+            auto hit = a.load(fourth, 0, pieces);
+            CHECK(hit.length == 96 && hit.data == engine.expected(96));
+            // Read again from token 60 (a reply read as a prompt): the file goes on from the last
+            // segment before it.
+            engine.read_again(60, 3);
             engine.captured = 0;
-            a.save(edited, 80, pieces, engine.capture());
-            CHECK(engine.captured == (80 - 48) * 8 + (80 / 4 - 48 / 4) * 3);
+            a.save(fourth, 104, pieces, engine.capture());
             CHECK(files().size() == 1);
-            hit = a.load(join(edited, {1}), 0, pieces);
-            CHECK(hit.length == 80 && hit.data == expected(2, 80));
-            CHECK(!a.load(third, 0, pieces).length);                  // (the old state at 96 is gone)
+            CHECK(engine.captured < rows(0, 104));
+            hit = a.load(fourth, 0, pieces);
+            CHECK(hit.length == 104 && hit.data == engine.expected(104));
+            // A changed message near the end: the file keeps what is before it and goes on from there.
+            auto edited = fourth;
+            edited[100] = -5;
+            engine.read_again(100, 4);
+            a.save(edited, 108, pieces, engine.capture());
+            CHECK(files().size() == 1);
+            hit = a.load(edited, 0, pieces);
+            CHECK(hit.length == 108 && hit.data == engine.expected(108));
+            CHECK(!a.load(fourth, 0, pieces).length);                 // (the old state at 104 is gone)
+            // Another conversation with the same start: a file of its own, the first one stays.
+            auto other = std::vector<int>(fourth.begin(), fourth.begin() + 60);
+            other = join(other, tokens(50, 5000));
+            engine.read_again(60, 5);
+            a.save(other, 96, pieces, engine.capture());
+            CHECK(files().size() == 2);
+            hit = a.load(other, 0, pieces);
+            CHECK(hit.length == 96 && hit.data == engine.expected(96));
+            CHECK(a.load(edited, 0, pieces).length == 108);
+            // A write that fails half way: nothing half-written stays, the older copy neither goes.
+            engine.read_again(0, 6);
+            engine.fail_from = 24;
+            a.save(join(other, {1}), 104, pieces, engine.capture());
+            engine.fail_from = SIZE_MAX;
+            CHECK(files().size() == 2);
+            for (const auto& f : fs::directory_iterator(dir)) CHECK(f.path().extension() != ".pending");
+            CHECK(a.load(other, 0, pieces).length == 96);
         }
-        std::puts("PASS a new engine, a prompt read again and a changed message");
+        std::puts("PASS a new engine, prompts read again, changed messages, shared starts and failed writes");
 
         // Leftovers of a killed engine: a half-written new file and a torn last segment.
         const auto probe = tokens(48, 3000);
@@ -204,7 +240,7 @@ int main() {
             CHECK(!fs::exists(dir / "tintero-archive-v1-0123456789abcdef.bin.pending"));
             CHECK(fs::file_size(file) == size);
             auto hit = a.load(probe, 0, pieces);
-            CHECK(hit.length == 40 && hit.data == expected(2, 40));
+            CHECK(hit.length == 40 && hit.data == engine.expected(40));
         }
         // A changed byte in the rows: the conversation is read again and the bad part goes.
         {
@@ -261,12 +297,7 @@ int main() {
         {
             Archive a;
             open(a);
-            engine.lineage = 1;
-            for (int c = 0; c < 70; ++c) {
-                const auto t = tokens(80, 10000 * (c + 1));
-                a.reading(t, 0);
-                a.save(t, 64, pieces, engine.capture());
-            }
+            for (int c = 0; c < 70; ++c) a.save(tokens(80, 10000 * (c + 1)), 64, pieces, engine.capture());
             CHECK(files().size() == 64);
             CHECK(a.load(join(tokens(64, 700000), {1}), 0, pieces).length == 64);
             CHECK(!a.load(join(tokens(64, 10000), {1}), 0, pieces).length);
@@ -275,17 +306,19 @@ int main() {
         set_env("TINTERO_PREFIX_PERSIST_STEP", "1024");
         {
             Archive a;
-            open(a, "test", 65536);
-            for (int c = 1; c <= 3; ++c) {
-                const auto big = tokens(50001, 100000 * c);
-                a.reading(big, 0);
-                a.save(big, 50000, pieces, engine.capture());
-            }
+            open(a, "test", 262144);
+            for (int c = 1; c <= 3; ++c) a.save(tokens(50001, 100000 * c), 50000, pieces, engine.capture());
             uint64_t total = 0;
             for (const auto& f : files()) total += fs::file_size(f);
             CHECK(total <= (1u << 20));
             CHECK(a.load(tokens(50001, 300000), 0, pieces).length == 50000);
             CHECK(!a.load(tokens(50001, 100000), 0, pieces).length);
+            // A conversation bigger than the whole budget: nothing written, nothing evicted.
+            const auto kept = files();
+            a.save(tokens(150001, 900000), 150000, pieces, engine.capture());
+            CHECK(files() == kept);
+            for (const auto& f : fs::directory_iterator(dir)) CHECK(f.path().extension() != ".pending");
+            CHECK(a.load(tokens(50001, 300000), 0, pieces).length == 50000);
         }
         live.clear();
         // Files unused for a week go.

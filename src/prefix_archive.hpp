@@ -38,11 +38,11 @@ public:
 
     // The longest saved start of `prompt` past `reused`, shorter than the prompt.
     Hit load(const std::vector<int>& prompt, size_t reused, const Pieces& pieces);
-    // Before reading `prompt` on from `reused`: rows from there are computed anew, so a file
-    // holding the same tokens no longer matches what the engine has and takes no appends.
-    void reading(const std::vector<int>& prompt, size_t reused);
-    // After reading `prompt`: the engine holds the recurrent state at `position`.
+    // After reading `prompt`: the engine holds the recurrent state at `position` and the rows before
+    // it. A file of this conversation grows only where its rows are the engine's (Capture compares).
     void save(const std::vector<int>& prompt, size_t position, const Pieces& pieces, const Capture& capture);
+    // Until the last write is on disk (the destructor waits too).
+    void wait();
 
 private:
     struct Impl;

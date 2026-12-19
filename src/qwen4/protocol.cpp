@@ -571,7 +571,6 @@ struct Session {
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
                 gpu_model->replace_prefix(static_cast<int>(total), keep_device_boundary);
         }
-        if (persistent && cache && reused < total) persistent->reading(req.prompt, reused);
         const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
         if (req.seed >= 0) {

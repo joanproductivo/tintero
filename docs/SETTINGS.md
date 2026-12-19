@@ -308,13 +308,18 @@ export TINTERO_PREFIX_PERSIST_MIB=8192
 and the recurrent state there. A later turn appends only its new rows and the state at their end, once
 it adds at least that many tokens, so disk writes grow with what is read rather than with the length of
 the conversation. After a restart the engine loads the longest saved start of a prompt (at most one step
-short of it) and reads on from there. A changed earlier message cuts the file back to the last segment
-before the change; a conversation read again from scratch starts a new file and the older one goes.
+short of it) and reads on from there. Before appending, the engine compares its own rows of the file's last
+matching segment with the file, so a file only grows on rows the engine actually holds: tokens read again
+(with other bytes) go on from the last segment before them, or start a new file. A change near the end of
+a conversation cuts its file back; a prompt that leaves a file well before its end (another conversation
+with the same start, a rewritten history) gets a file of its own. An older file whose tokens all start a
+newer one goes once the newer one is on disk. A conversation larger than the whole budget is not saved.
 
 - Requires `TINTERO_QWEN4_PREFIX=1`. DFlash, LoRA, ablation, image requests and requests with
   system-prefix hints are excluded.
-- Saving copies the new rows from the GPU once the prompt is read; a long prompt is written in segments
-  of a step, so host memory holds at most two of them. Loading needs host memory for the whole prefix.
+- Saving copies the new rows from the GPU once the prompt is read, before the reply; a long prompt is
+  written in segments of a step, so host memory holds at most two of them, and the reply waits for all
+  but the last write. Loading needs host memory for the whole prefix.
 
 **Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
 before generating the reply. An exact match can use the saved logits; for an extended prompt it resumes
