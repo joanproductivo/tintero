@@ -9,6 +9,8 @@ on:
       tag:
         type: string
         required: true
+  push:              # (fork only: a build of this branch to try on our own machine)
+    branches: [build-main]
   pull_request:
     paths:
       - .github/workflows/windows-package.yml
