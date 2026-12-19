@@ -49,6 +49,7 @@ constexpr uint64_t segment_magic = 0x31544e454d474553ull;  // "SEGMENT1"
 constexpr auto lifetime = std::chrono::hours(7 * 24);
 constexpr size_t max_files = 64;
 constexpr size_t io_block = size_t(1) << 26;
+constexpr size_t segment_tokens = 4096;   // rows copied and written at a time (~50 MB for Qwen4 35B)
 
 // A file: FileHeader, then segments. A segment: SegmentHeader, the bytes of each piece's rows,
 // the token ids [from, to), the state at `to` if any, then each piece's rows [from, to).
@@ -608,13 +609,13 @@ struct PrefixArchive::Impl {
             return rows.size() == bytes && rows_digest(rows, s.parts) == s.rows_check;
         };
         for (const auto& c : candidates) {
-            if (c.at <= from || checks >= 8) break;
+            if (c.at <= from || checks >= 12) break;
             const Entry& e = *find(c.name);
             size_t good = 0;           // segments known to match
             if (same(e, c.keep)) {
                 good = c.keep;
             } else {
-                for (size_t hi = c.keep - 1; good < hi && checks < 8;) {
+                for (size_t hi = c.keep - 1; good < hi && checks < 12;) {
                     const size_t mid = (good + hi + 1) / 2;
                     if (same(e, mid)) good = mid;
                     else hi = mid - 1;
@@ -643,7 +644,8 @@ struct PrefixArchive::Impl {
         std::vector<size_t> before = pieces(from);
         const auto all = pieces(position);
         if (before.size() != zero.size() || all.size() != zero.size()) return;
-        const uint64_t segments = (position - from + step - 1) / step;
+        const size_t span = std::min(step, segment_tokens);
+        const uint64_t segments = (position - from + span - 1) / span;
         uint64_t bytes = (fresh ? sizeof(FileHeader) : 0) +
                          segments * (sizeof(SegmentHeader) + zero.size() * sizeof(uint64_t)) +
                          (position - from) * sizeof(int) + state_bytes;
@@ -664,11 +666,11 @@ struct PrefixArchive::Impl {
             if (!find(name)) return;
         }
         if (!make_room(bytes, fresh ? std::string() : name)) return;
-        // Segments of at most `step` tokens, so a long read never needs all its rows in memory at once.
+        // Segments of at most `span` tokens, so a long read never needs all its rows in memory at once.
         // Only the last one carries the state: the engine has it only there. A new file is written
         // under another name and published with its last segment.
         for (size_t a = from; a < position;) {
-            const size_t b = std::min(position, a + step);
+            const size_t b = std::min(position, a + span);
             const bool last = b == position, first = fresh && a == from;
             const auto after = pieces(b);
             Job job;

@@ -321,6 +321,21 @@ int main() {
             CHECK(a.load(tokens(50001, 300000), 0, pieces).length == 50000);
         }
         live.clear();
+        // A state every step, copied and written in segments of at most 4096 tokens.
+        set_env("TINTERO_PREFIX_PERSIST_STEP", "8192");
+        {
+            Archive a;
+            open(a, "test", 65536);
+            const auto c = tokens(30001, 2000000);
+            engine.largest = 0;
+            a.save(c, 20000, pieces, engine.capture());
+            CHECK(engine.largest == 4096);
+            a.save(c, 30000, pieces, engine.capture());
+            auto hit = a.load(c, 0, pieces);
+            CHECK(hit.length == 30000 && hit.data == engine.expected(30000));
+            CHECK(a.load(std::vector<int>(c.begin(), c.begin() + 25000), 0, pieces).length == 20000);
+        }
+        live.clear();
         // Files unused for a week go.
         for (const auto& f : files())
             fs::last_write_time(f, fs::file_time_type::clock::now() - std::chrono::hours(24 * 8));

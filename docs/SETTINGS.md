@@ -317,9 +317,9 @@ newer one goes once the newer one is on disk. A conversation larger than the who
 
 - Requires `TINTERO_QWEN4_PREFIX=1`. DFlash, LoRA, ablation, image requests and requests with
   system-prefix hints are excluded.
-- Saving copies the new rows from the GPU once the prompt is read, before the reply; a long prompt is
-  written in segments of a step, so host memory holds at most two of them, and the reply waits for all
-  but the last write. Loading needs host memory for the whole prefix.
+- Saving copies the new rows from the GPU once the prompt is read, before the reply, in segments of at
+  most 4096 tokens (about 50 MB for Qwen4 35B): host memory holds at most two of them, and the reply waits
+  for all but the last write. Loading needs host memory for the whole prefix.
 
 **Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
 before generating the reply. An exact match can use the saved logits; for an extended prompt it resumes
