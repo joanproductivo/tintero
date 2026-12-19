@@ -491,6 +491,12 @@ def engine_error_body(e: "EngineFault", anthropic: bool = False) -> dict:
     return {"error": {**err, "code": "engine_error"}}
 
 
+def engine_err(text: str) -> Exception:
+    """An engine's ERR line as the request's error: a ValueError (a 400, the request's own fault), except a doorbell
+    wait the engine let go after a driver stall (TINTERO_QWEN4_DOORBELL_RELEASE_S), which is the engine's own."""
+    return EngineFault(text) if "doorbell wait released" in text else ValueError(text)
+
+
 def died_text(e: Exception) -> str:
     """An EngineDied's message for a client: the engine starts again with the next request - unless it is an
     EngineFault that left the engine running (it says what happened itself)."""
@@ -1446,7 +1452,7 @@ class StrataEngine:
                 elif line.startswith("ERR"):
                     done = True
                     self._done_after_err()        # (an engine may end the request with a DONE after it)
-                    raise ValueError(line[4:].strip())
+                    raise engine_err(line[4:].strip())
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
@@ -1626,7 +1632,7 @@ class StrataEngine:
                     return
                 elif line.startswith("ERR "):
                     done = True
-                    raise ValueError(line.split(None, 2)[2].strip() if len(f) > 2 else "engine error")
+                    raise engine_err(line.split(None, 2)[2].strip() if len(f) > 2 else "engine error")
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
                 try:

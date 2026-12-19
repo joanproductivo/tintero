@@ -12726,6 +12726,36 @@ struct GpuModel::Impl {
     HostDoorbell* h_doorbell = nullptr;
     HostDoorbell* d_doorbell = nullptr;
     uint32_t doorbell_seq = 0;
+    // A doorbell round whose host thread stops moving.  The WDDM stalls park it inside a CUDA call (an expert
+    // upload's cudaMemcpyAsync, on a lock a driver thread holds while that thread spins), while the GPU spins in
+    // moe_wait_miss_doorbell_kernel for this same host thread's host_done.  doorbell_guard_main lets the GPU leave
+    // its wait (kDoorbellError, written to mapped host memory: no CUDA call) after TINTERO_QWEN4_DOORBELL_RELEASE_S
+    // seconds without progress (default 5, 0 = off); the round then ends with an error and the engine goes on.
+    double db_release_s = [] {
+        const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_RELEASE_S");
+        return (v && *v) ? std::max(0.0, std::atof(v)) : 5.0;
+    }();
+    std::atomic<uint32_t> db_beat{0};          // the host's progress in a round: its polls and layers
+    std::atomic<bool> db_released{false};
+    std::atomic<int64_t> db_released_at_ns{0};
+    std::mutex db_round_mu;
+    std::condition_variable db_guard_cv;
+    bool db_in_round = false;                  // (db_round_mu)
+    bool db_guard_stop = false;                // (db_round_mu)
+    struct DoorbellGuard {                     // (joined before the doorbell's memory goes, and on a failed start)
+        Impl* m = nullptr;
+        std::thread t;
+        void stop() {
+            if (!t.joinable()) return;
+            {
+                std::lock_guard lk(m->db_round_mu);
+                m->db_guard_stop = true;
+            }
+            m->db_guard_cv.notify_all();
+            t.join();
+        }
+        ~DoorbellGuard() { stop(); }
+    } db_guard;
 
     // Decode graphs over the expert cache (TINTERO_QWEN4_CACHE_GRAPH=0 turns them off). A graph step is a bet
     // that every routed expert is already in VRAM: it saves the state a step overwrites, runs
@@ -14093,6 +14123,10 @@ struct GpuModel::Impl {
                     h_doorbell = static_cast<HostDoorbell*>(hp);
                     d_doorbell = static_cast<HostDoorbell*>(dp);
                     std::memset(h_doorbell, 0, sizeof(HostDoorbell));
+                    if (db_release_s > 0) {
+                        db_guard.m = this;
+                        db_guard.t = std::thread([this] { doorbell_guard_main(); });
+                    }
                 } else {
                     cudaFreeHost(hp);
                     cudaGetLastError();
@@ -15117,6 +15151,7 @@ struct GpuModel::Impl {
     }
 
     ~Impl() {
+        db_guard.stop();
         save_expert_profile();
         report_profile();
         if (copy_stream) cudaStreamSynchronize(copy_stream);
@@ -21017,6 +21052,7 @@ struct GpuModel::Impl {
                     check_cuda(cudaStreamSynchronize(copy_stream), "sync doorbell miss upload");
                 }
             }
+            if (db_released.load(std::memory_order_acquire)) doorbell_released_throw();
             std::atomic_ref(slot.host_done).store(round_seq, std::memory_order_release);
         } catch (...) {
             // Subsequent layers in the already queued graph must also be able to leave their wait.
@@ -21046,6 +21082,53 @@ struct GpuModel::Impl {
         }
     }
 
+    static int64_t steady_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void doorbell_guard_main() {
+        uint32_t last = 0;
+        int64_t still_since = steady_ns();
+        std::unique_lock lk(db_round_mu);
+        while (!db_guard_cv.wait_for(lk, std::chrono::milliseconds(250), [this] { return db_guard_stop; })) {
+            const int64_t t = steady_ns();
+            const uint32_t b = db_beat.load(std::memory_order_relaxed);
+            if (!db_in_round || b != last || db_released.load(std::memory_order_relaxed)) {
+                last = b;
+                still_since = t;
+                continue;
+            }
+            const double s = double(t - still_since) * 1e-9;
+            if (s < db_release_s) continue;
+            // (under db_round_mu: the round this was measured in is still the one running)
+            db_released_at_ns.store(t, std::memory_order_relaxed);
+            db_released.store(true, std::memory_order_release);
+            for (auto& layer : h_doorbell->layers)
+                std::atomic_ref(layer.host_done).store(kDoorbellError, std::memory_order_release);
+            std::fprintf(stderr, "tintero: Qwen4 doorbell: the host has not moved for %.0f s in a round; letting the "
+                         "GPU leave its wait (TINTERO_QWEN4_DOORBELL_RELEASE_S)\n", s);
+        }
+    }
+
+    [[noreturn]] void doorbell_released_throw() {
+        const double s = double(steady_ns() - db_released_at_ns.load(std::memory_order_relaxed)) * 1e-9;
+        std::fprintf(stderr, "tintero: Qwen4 doorbell: the host moved again %.1f s after the release; this answer "
+                     "ends with an error and the engine goes on\n", s);
+        throw std::runtime_error("doorbell wait released: the GPU driver stalled this answer; ask again");
+    }
+
+    // A release seen between two layers: every miss service so far ended whole, so only the graph's remaining
+    // waits (kDoorbellError) and the GPU's copy of the row table are left to put right.
+    void doorbell_release_cleanup() {
+        for (auto& layer : h_doorbell->layers)
+            std::atomic_ref(layer.host_done).store(kDoorbellError, std::memory_order_release);
+        cudaStreamSynchronize(copy_stream);
+        cudaStreamSynchronize(stream);
+        sync_d_row_of_full();
+        std::memset(h_doorbell, 0, sizeof(HostDoorbell));
+    }
+
     // A doorbell wait that no longer moves (the stalls seen under WDDM): say once what it waits for,
     // so the log shows whether the host waits for its own expert upload or for the GPU.
     static bool report_doorbell_wait(std::chrono::steady_clock::time_point since, const char* what, int layer) {
@@ -21056,6 +21139,19 @@ struct GpuModel::Impl {
     }
 
     void run_doorbell_loop_range(uint32_t round_seq, int count_slots, int start_layer, int end_layer) {
+        {
+            std::lock_guard lk(db_round_mu);
+            db_released.store(false, std::memory_order_relaxed);
+            db_beat.fetch_add(1, std::memory_order_relaxed);
+            db_in_round = true;
+        }
+        struct RoundEnd {
+            Impl* m;
+            ~RoundEnd() {
+                std::lock_guard lk(m->db_round_mu);
+                m->db_in_round = false;
+            }
+        } round_end{this};
         // Flush queued work before polling mapped host flags. On Windows WDDM,
         // cudaGraphLaunch buffers in user space until a stream query/sync kicks the GPU.
         {
@@ -21068,6 +21164,11 @@ struct GpuModel::Impl {
         auto progress = std::chrono::steady_clock::now();
         bool told = false;
         while (true) {
+            db_beat.fetch_add(1, std::memory_order_relaxed);
+            if (db_released.load(std::memory_order_acquire)) {
+                doorbell_release_cleanup();
+                doorbell_released_throw();
+            }
             bool handled = false;
             for (int l = scan_from; l < end_layer; ++l) {
                 if (std::atomic_ref(h_doorbell->layers[l].gpu_seq).load(std::memory_order_acquire) == round_seq) {
@@ -21085,6 +21186,16 @@ struct GpuModel::Impl {
             if (std::atomic_ref(h_doorbell->finish_seq).load(std::memory_order_acquire) == round_seq) {
                 for (int l = start_layer; l < end_layer; ++l) {
                     if (!serviced[l]) account_doorbell_hits_layer(l, count_slots);
+                }
+                bool released;
+                {
+                    std::lock_guard lk(db_round_mu);
+                    released = db_released.load(std::memory_order_relaxed);
+                    if (!released) db_in_round = false;
+                }
+                if (released) {
+                    doorbell_release_cleanup();
+                    doorbell_released_throw();
                 }
                 break;
             }
