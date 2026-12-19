@@ -21003,10 +21003,14 @@ struct GpuModel::Impl {
             if (!cache.missed.empty() || db_cpu_rows > 0) {
                 if (doorbell_spin_sync && upload_done_ev) {
                     check_cuda(cudaEventRecord(upload_done_ev, copy_stream), "record doorbell upload_done");
+                    const auto since = std::chrono::steady_clock::now();
+                    unsigned spins = 0;
+                    bool told = false;
                     while (true) {
                         const auto st = cudaEventQuery(upload_done_ev);
                         if (st == cudaSuccess) break;
                         if (st != cudaErrorNotReady) check_cuda(st, "spin doorbell upload_done");
+                        if (!told && (++spins & 0x3fffu) == 0) told = report_doorbell_wait(since, "the expert upload", layer_id);
                         cpu_spin_pause();
                     }
                 } else {
@@ -21042,6 +21046,15 @@ struct GpuModel::Impl {
         }
     }
 
+    // A doorbell wait that no longer moves (the stalls seen under WDDM): say once what it waits for,
+    // so the log shows whether the host waits for its own expert upload or for the GPU.
+    static bool report_doorbell_wait(std::chrono::steady_clock::time_point since, const char* what, int layer) {
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
+        if (s < 5) return false;
+        std::fprintf(stderr, "tintero: Qwen4 doorbell: %.0f s waiting for %s at layer %d\n", s, what, layer);
+        return true;
+    }
+
     void run_doorbell_loop_range(uint32_t round_seq, int count_slots, int start_layer, int end_layer) {
         // Flush queued work before polling mapped host flags. On Windows WDDM,
         // cudaGraphLaunch buffers in user space until a stream query/sync kicks the GPU.
@@ -21052,6 +21065,8 @@ struct GpuModel::Impl {
         bool serviced[kMaxDoorbellLayers] = {};
         unsigned polls = 0;
         int scan_from = start_layer;
+        auto progress = std::chrono::steady_clock::now();
+        bool told = false;
         while (true) {
             bool handled = false;
             for (int l = scan_from; l < end_layer; ++l) {
@@ -21063,7 +21078,10 @@ struct GpuModel::Impl {
                     break;
                 }
             }
-            if (handled) continue;
+            if (handled) {
+                progress = std::chrono::steady_clock::now();
+                continue;
+            }
             if (std::atomic_ref(h_doorbell->finish_seq).load(std::memory_order_acquire) == round_seq) {
                 for (int l = start_layer; l < end_layer; ++l) {
                     if (!serviced[l]) account_doorbell_hits_layer(l, count_slots);
@@ -21074,6 +21092,7 @@ struct GpuModel::Impl {
             if ((++polls & 0x3fffu) == 0) {
                 const auto status = cudaStreamQuery(stream);
                 if (status != cudaErrorNotReady) check_cuda(status, "wait for routed experts");
+                if (!told) told = report_doorbell_wait(progress, "the GPU", scan_from);
             }
             cpu_spin_pause();
         }
