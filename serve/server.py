@@ -1365,6 +1365,17 @@ class StrataEngine:
                 self._lora_command(f"LORA_UNLOAD {generation}")
                 self._loaded_loras.remove(generation)
 
+    def hold_key(self, sampling) -> str:
+        """` hold_at=N` for a continuation of this server's own text (Server._sliced: the client's prompt ends at N, the
+        rest is what the server wrote - the thinking it closed, an answer cut in fair slices, a loop guard's restart):
+        the engine keeps the client's chunk boundary on the host until the next request, which can leave the server's
+        text before the new boundary (its history tokenized another way) and then goes on from there instead of
+        reading the whole conversation again.  Only when the engine says it understands the key."""
+        hold = (sampling or {}).get("_hold_at")
+        if isinstance(hold, int) and not isinstance(hold, bool) and hold > 0 and (self.info or {}).get("hold_at"):
+            return f" hold_at={hold}"
+        return ""
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
@@ -1387,6 +1398,7 @@ class StrataEngine:
         system = (sampling or {}).get("_qwen4_system")
         if not embeddings and isinstance(system, Qwen4SystemPrefix) and self.info.get("system_prefix"):
             keys += f" system_prefix={system.tokens}:{system.template_id}"
+        keys += self.hold_key(sampling)
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
@@ -1558,6 +1570,7 @@ class StrataEngine:
         ablate = (sampling or {}).get("ablate")
         if isinstance(ablate, bool) and has_request_ablation(self):
             keys += f" ablate={int(ablate)}"
+        keys += self.hold_key(sampling)
         keys += f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
@@ -4232,6 +4245,8 @@ class Service:
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
+            if produced and not emb:                    # (on from its own text: StrataEngine.hold_key)
+                smp_call = {**(smp_call or {}), "_hold_at": len(ids)}
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, claimed = fair_slice_seconds(), None, False, False
